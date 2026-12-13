@@ -30,3 +30,5 @@ Pass `--scenario NAME` and override any preset with `-n`, `-i`, `--burst` or `--
 ## Reports
 
 Use `--perf` for a timestamped CSV in the current directory or `--perf-output PATH` for a unique filename. Sampling is off by default. CSV rows cover about one second each. CPU is normalized to logical processor count. GC counts are cumulative. Read and UI rates count completed lines. Pending excludes any batch currently being applied. Flush time covers synchronous batch processing. Dispatcher delay measures a background-priority callback with at most one outstanding probe, sampled every 100 ms. A zero maximum can also mean no callback completed during that interval. The adjacent `.csv.json` file summarizes completed probes in milliseconds. These measurements exclude actual frame presentation.
+
+Use `--scenario timeline --burst 10 -i 20 --uniform-time` for simulated 2 ms sampling with ten lines written per burst. Without `--uniform-time`, timestamps reflect actual write times. With `-i 0 --uniform-time`, simulated time advances 1 ms per line. Sub-millisecond intervals share timestamps at millisecond resolution.

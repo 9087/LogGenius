@@ -7,6 +7,7 @@ internal class Program
 {
     static void Main(string[] args)
     {
+        bool uniformTime = false;
         int intervalMs = 1;
         int burst = 1, padding = 0, splitMs = 0, flushEvery = 1000;
         string? outputDir = null;
@@ -39,6 +40,7 @@ internal class Program
             if (i == preset) { i++; continue; }
             switch (args[i])
             {
+                case "--uniform-time": uniformTime = true; break;
                 case "--interval" or "-i" or "--burst" or "--padding" or "--split-ms" or "--flush" or "--count" or "-n":
                     string option = args[i];
                     int min = option is "--burst" or "--flush" or "--count" or "-n" ? 1 : 0;
@@ -119,8 +121,11 @@ internal class Program
 
         while (!stop.IsCancellationRequested && (!totalCount.HasValue || lineNumber < totalCount.Value))
         {
-            var now = startTime + sw.Elapsed;
-            double elapsedSeconds = sw.Elapsed.TotalSeconds;
+            // Simulate evenly spaced samples independently of OS timer jitter and batched writes.
+            long elapsedMs = uniformTime ? lineNumber * Math.Max(1, intervalMs) / (intervalMs == 0 ? 1 : burst)
+                                         : sw.ElapsedMilliseconds;
+            var now = startTime.AddMilliseconds(elapsedMs);
+            double elapsedSeconds = elapsedMs / 1000d;
             int frameNumber = (int)(elapsedSeconds / 0.016) % 1000;
 
             string timestamp = now.ToString("yyyy.MM.dd-HH.mm.ss:") + now.Millisecond.ToString("D3");
@@ -202,6 +207,7 @@ internal class Program
             "Options:\n" +
             "  --scenario <name>       steady, burst, large-file, long-line, endurance, timeline, filtering, background\n" +
             "  -i, --interval <ms>     Milliseconds per burst (default: 1, 0 = unlimited)\n" +
+            "  --uniform-time          Space timestamps evenly within bursts (1 ms per line with -i 0)\n" +
             "  --burst <lines>         Lines per burst (default: 1)\n" +
             "  --padding <chars>       Extra characters per line (default: 0)\n" +
             "  --split-ms <ms>         Flush each prefix and pause before its message\n" +
