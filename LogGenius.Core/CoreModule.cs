@@ -30,7 +30,7 @@ namespace LogGenius.Core
 
         [ObservableProperty]
         [Setting]
-        private int _UpdateBufferSize = 1 << 24;
+        private int _UpdateBufferSize = 1 << 15;
 
         [ObservableProperty]
         [Setting]

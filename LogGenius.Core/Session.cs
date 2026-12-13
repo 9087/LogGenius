@@ -69,6 +69,18 @@ namespace LogGenius.Core
 
         public Action? EntriesRefreshed { get; set; }
 
+        public event Action<int, double>? BatchMeasured;
+        private long parsedLines;
+        public long ParsedLines => Interlocked.Read(ref parsedLines);
+        public int PendingCount
+        {
+            get
+            {
+                lock (PendingEntriesLock)
+                    return PendingBatches.Count * BatchSize + PendingEntries.Count;
+            }
+        }
+
         public Action<List<Entry>>? EntriesAdded { get; set; }
 
         public Action? EntriesCleared { get; set; }
@@ -84,7 +96,14 @@ namespace LogGenius.Core
 
         #region Coalesce / Backpressure
 
+        private const int BatchSize = 4096;
+        private const int BacklogLimit = 8 * BatchSize;
+        private readonly Queue<List<Entry>> PendingBatches = new();
         private List<Entry> PendingEntries = new();
+        private bool WindowActive = true;
+
+        private TimeSpan FlushInterval => TimeSpan.FromMilliseconds(WindowActive
+            ? CoreModule.Instance.FlushIntervalActive : CoreModule.Instance.FlushIntervalInactive);
 
         private readonly object PendingEntriesLock = new();
 
@@ -256,7 +275,18 @@ namespace LogGenius.Core
                     if (partial)
                         Entries.RemoveAt(Entries.Count - 1);
                 }
-                PendingEntries.AddRange(Entries);
+                Interlocked.Add(ref parsedLines, Entries.Count);
+                for (int offset = 0; offset < Entries.Count;)
+                {
+                    int count = Math.Min(BatchSize - PendingEntries.Count, Entries.Count - offset);
+                    for (int i = 0; i < count; i++)
+                        PendingEntries.Add(Entries[offset++]);
+                    if (PendingEntries.Count == BatchSize)
+                    {
+                        PendingBatches.Enqueue(PendingEntries);
+                        PendingEntries = new();
+                    }
+                }
                 if (!IsFlushScheduled)
                 {
                     IsFlushScheduled = true;
@@ -273,11 +303,9 @@ namespace LogGenius.Core
         /// </summary>
         public void SetWindowActive(bool isActive)
         {
+            WindowActive = isActive;
             if (FlushTimer != null)
-            {
-                FlushTimer.Interval = TimeSpan.FromMilliseconds(
-                    isActive ? CoreModule.Instance.FlushIntervalActive : CoreModule.Instance.FlushIntervalInactive);
-            }
+                FlushTimer.Interval = FlushInterval;
             if (isActive)
             {
                 // Window re-activated, immediately flush all pending entries
@@ -293,9 +321,7 @@ namespace LogGenius.Core
             }
             if (FlushTimer != null && !FlushTimer.IsEnabled)
             {
-                // Use the active-interval from CoreModule as the initial rate;
-                // SetWindowActive will adjust it when the window state changes.
-                FlushTimer.Interval = TimeSpan.FromMilliseconds(CoreModule.Instance.FlushIntervalActive);
+                FlushTimer.Interval = FlushInterval;
                 FlushTimer.Start();
             }
         }
@@ -306,16 +332,23 @@ namespace LogGenius.Core
 
             lock (PendingEntriesLock)
             {
-                if (PendingEntries.Count == 0 && PendingPreview == VisiblePreview)
+                if (PendingBatches.Count > 0 && FlushTimer != null)
+                {
+                    // Yield between full batches so input and rendering can run.
+                    FlushTimer.Interval = TimeSpan.FromMilliseconds(1);
+                }
+                else if (PendingEntries.Count == 0 && PendingPreview == VisiblePreview)
                 {
                     FlushTimer?.Stop();
                     IsFlushScheduled = false;
                 }
+                else if (FlushTimer != null)
+                    FlushTimer.Interval = FlushInterval;
             }
         }
 
         /// <summary>
-        /// Drains all pending entries as a single bulk push on the UI thread
+        /// Transfers ownership of one pending batch on the UI thread
         /// when the timer ticks or the window becomes active.
         /// </summary>
         private void FlushPendingEntries()
@@ -326,19 +359,29 @@ namespace LogGenius.Core
             lock (PendingEntriesLock)
             {
                 if (DisplayGeneration != Generation ||
-                    (PendingEntries.Count == 0 && PendingPreview == VisiblePreview))
+                    (PendingBatches.Count == 0 && PendingEntries.Count == 0 && PendingPreview == VisiblePreview))
                 {
                     return;
                 }
                 generation = Generation;
-                preview = PendingPreview;
-                entriesToPush = new List<Entry>(PendingEntries);
-                PendingEntries.Clear();
+                if (PendingBatches.Count > 0)
+                    entriesToPush = PendingBatches.Dequeue();
+                else
+                {
+                    entriesToPush = PendingEntries;
+                    PendingEntries = new();
+                }
+                preview = PendingBatches.Count == 0 && PendingEntries.Count == 0 ? PendingPreview : null;
             }
 
             // The timer and activation callbacks already run on the UI thread.
             if (generation == Interlocked.Read(ref Generation))
+            {
+                var measure = BatchMeasured;
+                long start = measure == null ? 0 : Stopwatch.GetTimestamp();
                 PushBackEntriesInMainThread(entriesToPush, preview);
+                measure?.Invoke(entriesToPush.Count, (Stopwatch.GetTimestamp() - start) * 1000d / Stopwatch.Frequency);
+            }
         }
 
         #endregion
@@ -348,6 +391,7 @@ namespace LogGenius.Core
             lock (PendingEntriesLock)
             {
                 long generation = Interlocked.Increment(ref Generation);
+                PendingBatches.Clear();
                 PendingEntries.Clear();
                 PendingPreview = null;
                 IsFlushScheduled = false;
@@ -383,9 +427,19 @@ namespace LogGenius.Core
                 TotalLength = this.Reader.BaseStream.Length;
                 if (!Reader.EndOfStream)
                 {
+                    // Leave unread data on disk when the UI falls behind.
+                    bool throttled;
+                    lock (PendingEntriesLock)
+                        throttled = PendingBatches.Count * BatchSize >= BacklogLimit;
+                    if (throttled)
+                    {
+                        await Task.Delay(10, UpdatingTaskCancellationToken);
+                        continue;
+                    }
                     int Length = await Reader.ReadAsync(Buffer, UpdatingTaskCancellationToken);
-                    var entries = Generator.Push(Buffer, Length);
-                    PushBackEntries(entries, partial: !Generator.LastFinished);
+                    bool preview = Reader.EndOfStream;
+                    var entries = Generator.Push(Buffer, Length, preview);
+                    PushBackEntries(entries, partial: preview && !Generator.LastFinished);
                 }
                 else
                 {

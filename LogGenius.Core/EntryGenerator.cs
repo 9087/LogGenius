@@ -13,29 +13,43 @@ namespace LogGenius.Core
 
         private bool SkipLf;
 
-        public List<Entry> Push(Memory<char> Buffer, int Length)
+        public List<Entry> Push(Memory<char> Buffer, int Length, bool includePreview = true)
         {
             List<Entry> entries = new();
-            foreach (char ch in Buffer.Span[..Length])
+            var remaining = Buffer.Span[..Length];
+            if (SkipLf && !remaining.IsEmpty)
             {
-                if (SkipLf)
+                if (remaining[0] == LF)
+                    remaining = remaining[1..];
+                SkipLf = false;
+            }
+
+            while (!remaining.IsEmpty)
+            {
+                int end = remaining.IndexOfAny(CR, LF);
+                if (end < 0)
                 {
-                    SkipLf = false;
-                    if (ch == LF)
-                        continue;
+                    LineBuilder.Append(remaining);
+                    break;
                 }
-                if (ch == CR || ch == LF)
-                {
-                    entries.Add(new Entry(LineBuilder.ToString()));
-                    LineBuilder.Clear();
-                    SkipLf = ch == CR;
-                }
+
+                var line = remaining[..end];
+                if (LineBuilder.Length == 0)
+                    entries.Add(new Entry(line.ToString()));
                 else
                 {
-                    LineBuilder.Append(ch);
+                    LineBuilder.Append(line);
+                    entries.Add(new Entry(LineBuilder.ToString()));
+                    LineBuilder.Clear();
                 }
+
+                bool cr = remaining[end] == CR;
+                remaining = remaining[(end + 1)..];
+                SkipLf = cr && remaining.IsEmpty;
+                if (cr && !remaining.IsEmpty && remaining[0] == LF)
+                    remaining = remaining[1..];
             }
-            if (!LastFinished)
+            if (includePreview && !LastFinished)
                 entries.Add(new Entry(LineBuilder.ToString()));
             return entries;
         }
