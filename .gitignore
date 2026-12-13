@@ -1,12 +1,6 @@
 /_ReSharper.Caches
-/LogGenius/obj
-/LogGenius/bin
+[Bb]in/
+[Oo]bj/
 /.vs
 *.user
-/LogGenius.Core/bin
-/LogGenius.Core/obj
-/LogGenius.Entries/bin
-/LogGenius.Entries/obj
-/LogGenius.Timeline/bin
-/LogGenius.Timeline/obj
 /LogGenius/Properties/launchSettings.json
