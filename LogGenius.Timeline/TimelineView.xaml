@@ -1,4 +1,4 @@
-﻿<UserControl
+<UserControl
   x:Class="LogGenius.Modules.Timeline.TimelineView"
   xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
   xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -22,7 +22,7 @@
       <RowDefinition Height="1*"/>
       <RowDefinition Height="Auto"/>
     </Grid.RowDefinitions>
-    <Grid
+    <WrapPanel
       Grid.Row="0"
       Margin="12,0,12,0"
       >
@@ -42,6 +42,18 @@
           ToolTip="Minimize all section heights."
           />
       </modernwpf:SimpleStackPanel>
+      <StackPanel Orientation="Horizontal" Margin="10,3,12,3"
+                  DataContext="{x:Static LogGenius.Modules.Timeline:TimelineModule.Instance}">
+        <TextBlock Text="Chart" VerticalAlignment="Center" Margin="0,0,5,0"/>
+        <ComboBox Width="133" ItemsSource="{Binding Modes}" SelectedItem="{Binding Mode, Mode=TwoWay}"
+                  ToolTip="Auto shows candles when several samples share an interval."/>
+        <TextBlock Text="Period" VerticalAlignment="Center" Margin="10,0,5,0"/>
+        <ComboBox Width="98" ItemsSource="{Binding Periods}"
+                  DisplayMemberPath="Label" SelectedValuePath="Id" SelectedValue="{Binding PeriodIndex, Mode=TwoWay}"
+                  ToolTip="Candle period. Auto uses 1 ms candles at 1 ms/px or closer."/>
+        <CheckBox Content="Flip colors" Margin="10,0,0,0" VerticalAlignment="Center"
+                  IsChecked="{Binding ReverseColors, Mode=TwoWay}" ToolTip="Default: rising red, falling green"/>
+      </StackPanel>
       <modernwpf:SimpleStackPanel
         Spacing="12"
         HorizontalAlignment="Right"
@@ -91,7 +103,7 @@
           </Slider>
         </StackPanel>
       </modernwpf:SimpleStackPanel>
-    </Grid>
+    </WrapPanel>
     <Grid Grid.Row="1">
       <Border
         BorderThickness="0,1,0,0"
@@ -191,7 +203,7 @@
         Orientation="Horizontal"
         ValueChanged="OnScrollBarValueChanged"
         ViewportSize="{Binding ActualWidth, ElementName=PART_ListView}"
-        SmallChange="{Binding Timeline.MillisecondPerPixel, ElementName=THIS_TimelineView}"
+        SmallChange="1"
         LargeChange="{Binding ActualWidth, ElementName=PART_ListView}"
         modernwpf:ScrollBarHelper.IndicatorMode="None"
         >

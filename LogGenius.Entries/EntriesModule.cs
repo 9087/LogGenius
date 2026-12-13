@@ -47,13 +47,23 @@ namespace LogGenius.Modules.Entries
             FilteredEntriesViewSource.Filter += OnFiltering;
             Session.EntriesCleared += OnEntriesCleared;
             Session.EntryCreated += OnEntryCreated;
+            Session.EntryLocationRequested += LocateEntry;
             EntryMatchingState = new(FilterPattern, IsCaseSensitive, IsRegex);
+        }
+
+        private void LocateEntry(Entry entry)
+        {
+            var manager = LogGenius.Core.Manager.Instance;
+            manager.OpenWindow<EntriesWindow>();
+            if (manager.GetWindowItem<EntriesWindow>()?.Window is EntriesWindow window)
+                window.LocateEntry(entry);
         }
 
         ~EntriesModule()
         {
             Session.EntriesCleared -= OnEntriesCleared;
             Session.EntryCreated -= OnEntryCreated;
+            Session.EntryLocationRequested -= LocateEntry;
         }
 
         private void OnEntriesCleared()

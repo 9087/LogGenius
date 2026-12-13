@@ -61,8 +61,16 @@ namespace LogGenius.Modules.Entries
 
         private void OnFilteredEntryGridEntryDoubleClicked(object Sender, EntryDoubleClickedEventArgs EventArgs)
         {
-            PART_FullEntryGrid.SetSelectedItem(EventArgs.Item);
-            PART_FullEntryGrid.ScrollIntoView(EventArgs.Item);
+            LocateEntry(EventArgs.Item);
+        }
+
+        internal void LocateEntry(object entry)
+        {
+            if (WindowState == System.Windows.WindowState.Minimized)
+                WindowState = System.Windows.WindowState.Normal;
+            Activate();
+            PART_FullEntryGrid.SetSelectedItem(entry);
+            PART_FullEntryGrid.ScrollIntoView(entry);
         }
 
         private void OnFilterPatternAutoSuggestBoxTextChanged(ModernWpf.Controls.AutoSuggestBox Sender, ModernWpf.Controls.AutoSuggestBoxTextChangedEventArgs EventArgs)

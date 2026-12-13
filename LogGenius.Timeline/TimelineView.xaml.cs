@@ -1,4 +1,4 @@
-﻿using LogGenius.Core;
+using LogGenius.Core;
 using System.ComponentModel;
 using System.Globalization;
 using System.Windows;
@@ -34,7 +34,7 @@ namespace LogGenius.Modules.Timeline
                 return null;
             }
             var HeaderWidth = (double)Values[2];
-            return Math.Max(0, Timeline!.TotalMilliseconds / Timeline!.MillisecondPerPixel - (ActualWidth - HeaderWidth));
+            return Math.Max(0, Timeline!.TotalMilliseconds / Timeline!.MillisecondPerPixel + 24 - (ActualWidth - HeaderWidth));
         }
 
         public object[] ConvertBack(object Value, Type[] TargetTypes, object Parameter, CultureInfo Culture)
@@ -89,12 +89,11 @@ namespace LogGenius.Modules.Timeline
                 if (EventArgs.OldValue is Timeline OldTimeline)
                 {
                     OldTimeline.PropertyChanged -= TimelineView.OnTimelinePropertyChanged;
-                    OldTimeline.RecordAdded -= TimelineView.OnTrackRecordAdded;
                 }
-                if (EventArgs.NewValue is Timeline NewTimeline)
+                if (TimelineView.IsLoaded && EventArgs.NewValue is Timeline NewTimeline)
                 {
                     NewTimeline.PropertyChanged += TimelineView.OnTimelinePropertyChanged;
-                    NewTimeline.RecordAdded -= TimelineView.OnTrackRecordAdded;
+                    TimelineView.UpdateRuler();
                 }
             }
         }
@@ -147,56 +146,41 @@ namespace LogGenius.Modules.Timeline
         public TimelineView()
         {
             InitializeComponent();
-            var Descriptor = DependencyPropertyDescriptor.FromProperty(
-                ScrollBar.MaximumProperty, typeof(ScrollBar));
-            Descriptor.AddValueChanged(PART_ScrollBar, OnScrollBarMaximumChanged);
-
-            UpdateRulerDebouncer = Debouncer.Create(() => { UpdateRulerInternal(); });
-        }
-
-        ~TimelineView()
-        {
-            if (Timeline != null)
+            UpdateRulerDebouncer = Debouncer.Create(UpdateRulerInternal);
+            var descriptor = DependencyPropertyDescriptor.FromProperty(ScrollBar.MaximumProperty, typeof(ScrollBar));
+            Loaded += (_, _) =>
             {
-                Timeline.PropertyChanged -= OnTimelinePropertyChanged;
-                Timeline.RecordAdded -= OnTrackRecordAdded;
-            }
-            var Descriptor = DependencyPropertyDescriptor.FromProperty(
-                ScrollBar.MaximumProperty, typeof(ScrollBar));
-            Descriptor.AddValueChanged(PART_ScrollBar, OnScrollBarMaximumChanged);
-        }
-
-        protected void OnTrackRecordAdded(PropertyRecord Record)
-        {
-            UpdateRuler(true);
+                descriptor.AddValueChanged(PART_ScrollBar, OnScrollBarMaximumChanged);
+                if (Timeline != null) Timeline.PropertyChanged += OnTimelinePropertyChanged;
+                OnScrollBarMaximumChanged(this, EventArgs.Empty);
+                UpdateRuler();
+            };
+            Unloaded += (_, _) =>
+            {
+                descriptor.RemoveValueChanged(PART_ScrollBar, OnScrollBarMaximumChanged);
+                if (Timeline != null) Timeline.PropertyChanged -= OnTimelinePropertyChanged;
+            };
         }
 
         private void OnTimelinePropertyChanged(object? Sender, System.ComponentModel.PropertyChangedEventArgs EventArgs)
         {
-            if (EventArgs.PropertyName == nameof(Timeline.MillisecondPerPixel))
+            if (EventArgs.PropertyName is nameof(Timeline.MillisecondPerPixel) or nameof(Timeline.InitialTime))
             {
-                UpdateRuler(false);
+                UpdateRuler();
             }
         }
 
         private Debouncer UpdateRulerDebouncer;
 
-        protected void UpdateRuler(bool Async)
+        private void UpdateRuler()
         {
-            if (Async)
-            {
-                UpdateRulerDebouncer.Schedule();
-            }
-            else
-            {
-                UpdateRulerDebouncer.ExecuteImmediately();
-            }
+            if (IsLoaded) UpdateRulerDebouncer.Schedule();
         }
 
         protected void UpdateRulerInternal()
         {
             this.PART_Ruler.Children.Clear();
-            if (!Timeline.HasInitialTime)
+            if (Timeline?.HasInitialTime != true)
             {
                 return;
             }
@@ -258,13 +242,13 @@ namespace LogGenius.Modules.Timeline
             {
                 return;
             }
-            UpdateRuler(false);
+            UpdateRuler();
         }
 
         protected override void OnRenderSizeChanged(SizeChangedInfo SizeInfo)
         {
             base.OnRenderSizeChanged(SizeInfo);
-            UpdateRuler(true);
+            UpdateRuler();
         }
 
         private void OnListViewSelectionChanged(object Sender, SelectionChangedEventArgs EventArgs)

@@ -1,4 +1,4 @@
-﻿using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.ComponentModel;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 
@@ -33,7 +33,7 @@ namespace LogGenius.Modules.Timeline
         [NotifyPropertyChangedFor(nameof(MillisecondPerPixel))]
         [NotifyPropertyChangedFor(nameof(RulerMillisecondSpacing))]
         [NotifyPropertyChangedFor(nameof(RulerCountPerTimeTextBlock))]
-        private int _MillisecondPerPixelIndex = 1;
+        private int _MillisecondPerPixelIndex = 2;
 
         public float MillisecondPerPixel => TimelineModule.Instance.TimelineScaleChoices[MillisecondPerPixelIndex - 1].MillisecondPerPixel;
 
@@ -81,12 +81,13 @@ namespace LogGenius.Modules.Timeline
 
         public void UpdateCurrentTime(DateTime Time)
         {
-            CurrentTime = Time;
+            if (CurrentTime == null || Time > CurrentTime)
+                CurrentTime = Time;
         }
 
         public void UpdateInitialTime(DateTime Time)
         {
-            if (InitialTime == null)
+            if (InitialTime == null || Time < InitialTime)
             {
                 InitialTime = Time;
             }
@@ -113,7 +114,7 @@ namespace LogGenius.Modules.Timeline
         public DateTime? GetTimeByHorizontal(double Horizontal, double Offset)
         {
             Debug.Assert(InitialTime != null);
-            return ((DateTime) InitialTime).AddMilliseconds(GetMillisecondByHorizontal(Horizontal, Offset));
+            return InitialTime.Value.AddTicks((long)Math.Round(GetMillisecondByHorizontal(Horizontal, Offset) * TimeSpan.TicksPerMillisecond));
         }
     }
 }

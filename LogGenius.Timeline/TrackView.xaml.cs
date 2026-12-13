@@ -40,7 +40,7 @@ namespace LogGenius.Modules.Timeline
 
         private void OnTimelinePropertyChanged(object? Sender, System.ComponentModel.PropertyChangedEventArgs EventArgs)
         {
-            if (EventArgs.PropertyName == nameof(Timeline.MillisecondPerPixel))
+            if (EventArgs.PropertyName is nameof(Timeline.MillisecondPerPixel) or nameof(Timeline.InitialTime))
             {
                 UpdateCurves();
             }
@@ -164,17 +164,30 @@ namespace LogGenius.Modules.Timeline
             RecordMarkButtonStyle = TryFindResource("RecordMarkButtonStyle") as Style;
 
             UpdateCurvesDebouncer = Debouncer.Create(() => { UpdateCurvesInternal(); });
+            PART_Canvas.SizeChanged += (_, _) => UpdateCurves();
             Loaded += (_, _) =>
             {
+                TimelineModule.Instance.PropertyChanged += OnChartOptionsChanged;
                 if (Track != null) Track.RecordAdded += OnTrackRecordAdded;
                 if (Timeline != null) Timeline.PropertyChanged += OnTimelinePropertyChanged;
                 UpdateCurves();
             };
             Unloaded += (_, _) =>
             {
+                TimelineModule.Instance.PropertyChanged -= OnChartOptionsChanged;
                 if (Track != null) Track.RecordAdded -= OnTrackRecordAdded;
                 if (Timeline != null) Timeline.PropertyChanged -= OnTimelinePropertyChanged;
             };
+        }
+
+        private readonly CandleLayer candles = new();
+        private CandleCache cache = new();
+
+        private void OnChartOptionsChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
+        {
+            if (args.PropertyName is nameof(TimelineModule.Mode) or nameof(TimelineModule.PeriodIndex)
+                or nameof(TimelineModule.ReverseColors))
+                UpdateCurves();
         }
 
         protected void OnTrackRecordAdded(PropertyRecord Record)
@@ -246,9 +259,10 @@ namespace LogGenius.Modules.Timeline
         private void UpdateCurvesInternal()
         {
             if (!IsLoaded) return;
-            PART_Canvas.Children.Clear();
             if (Track == null || Track.KeyFrames.Count == 0 || this.Timeline?.InitialTime == null)
             {
+                PART_Canvas.Children.Clear();
+                cache = new();
                 PART_ButtonCacheCanvas.Children.Clear();
                 ButtonCache.Clear();
                 return;
@@ -258,8 +272,7 @@ namespace LogGenius.Modules.Timeline
             var Lower = (double)Identity.Lower!;
             var Upper = (double)Identity.Upper!;
             var ValueLength = Upper - Lower;
-            var InitialTime = (DateTime)Timeline.InitialTime!;
-            var ZeroTime = InitialTime + new TimeSpan(0, 0, 0, 0, (int)Math.Ceiling(Offset * Timeline.MillisecondPerPixel));
+            var ZeroTime = Timeline.GetTimeByHorizontal(0, Offset)!.Value;
 
             var EarliestKeyFrameIndex = FindEarliestKeyFrameIndexAfterTime(ZeroTime);
             if (EarliestKeyFrameIndex < 0)
@@ -273,14 +286,59 @@ namespace LogGenius.Modules.Timeline
                 float PaddingBottom = 10;
                 if (ValueLength == 0)
                 {
-                    return PaddingTop;
+                    return PART_Canvas.ActualHeight / 2;
                 }
                 return (1 - (Value - Lower) / ValueLength) * (this.PART_Canvas.ActualHeight - PaddingTop - PaddingBottom) + PaddingTop;
             }
 
+            var options = TimelineModule.Instance;
+            int period = options.GetPeriod(Timeline.MillisecondPerPixel);
+            double width = PART_Canvas.ActualWidth;
+            var leftTime = Timeline.GetTimeByHorizontal(0, Offset)!.Value;
+            var rightTime = Timeline.GetTimeByHorizontal(width, Offset)!.Value;
+            bool useCandles = options.Mode == ChartMode.Candlestick;
+            if (options.Mode == ChartMode.Auto)
+            {
+                int start = CandleCache.LowerBound(Track, leftTime.Ticks);
+                int stop = CandleCache.LowerBound(Track, rightTime.Ticks + 1);
+                int samples = 0;
+                double occupied = stop > start
+                    ? (Track.KeyFrames[stop - 1].DateTime - Track.KeyFrames[start].DateTime).TotalMilliseconds
+                    : 0;
+                double threshold = Math.Max(1, occupied / period * 2);
+                for (int i = start; i < stop && samples <= threshold; i++)
+                    samples += Track.KeyFrames[i].Records.Count;
+                useCandles = samples > threshold;
+            }
+            ChartSummary.Text = useCandles ? $"K · {period} ms" : "Line";
+            ChartSummary.Visibility = PART_Canvas.ActualHeight >= 48 ? Visibility.Visible : Visibility.Collapsed;
+            ScaleHigh.Text = Upper.ToString("G5");
+            ScaleLow.Text = Lower.ToString("G5");
+            ScaleHigh.Visibility = ScaleLow.Visibility = PART_Canvas.ActualHeight >= 76
+                ? Visibility.Visible : Visibility.Collapsed;
+            if (useCandles)
+            {
+                PART_ButtonCacheCanvas.Visibility = Visibility.Collapsed;
+                if (candles.Parent == null)
+                {
+                    PART_Canvas.Children.Clear();
+                    PART_Canvas.Children.Add(candles);
+                }
+                candles.Width = width;
+                candles.Height = PART_Canvas.ActualHeight;
+                // Include neighbors so scrolling across an edge preserves the opening value and gaps.
+                long margin = (CandleLayer.MaxMissing + 1L) * period * TimeSpan.TicksPerMillisecond;
+                var from = new DateTime(Math.Max(0, leftTime.Ticks - margin));
+                var to = new DateTime(Math.Min(DateTime.MaxValue.Ticks, rightTime.Ticks + margin));
+                candles.SetData(cache.Read(Track, from, to, period).Values, Identity.Name,
+                    Timeline, Offset, period, width, GetVerticalByValue, options.ReverseColors);
+                return;
+            }
+            PART_ButtonCacheCanvas.Visibility = Visibility.Visible;
+            PART_Canvas.Children.Clear();
+
             int VisibleFirstIndex = Math.Max(0, EarliestKeyFrameIndex - 1);
-            var right = Timeline.GetTimeByHorizontal(PART_Canvas.ActualWidth, Offset)!.Value;
-            int end = FindEarliestKeyFrameIndexAfterTime(right);
+            int end = FindEarliestKeyFrameIndexAfterTime(rightTime);
             var points = new List<(double X, PropertyRecord Record)>();
             int bucket = 0;
             double pixel = double.NaN;

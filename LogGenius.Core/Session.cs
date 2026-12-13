@@ -67,6 +67,14 @@ namespace LogGenius.Core
 
         private StreamReader? Reader { get; set; } = null;
 
+        public event Action<Entry>? EntryLocationRequested;
+
+        public void LocateEntry(Entry entry)
+        {
+            if (entry.Line > 0 && entry.Line <= Entries.Count && Entries[(int)entry.Line - 1] == entry)
+                EntryLocationRequested?.Invoke(entry);
+        }
+
         public Action? EntriesRefreshed { get; set; }
 
         public event Action<int, double>? BatchMeasured;

@@ -1,4 +1,4 @@
-﻿using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.ComponentModel;
 using LogGenius.Core;
 
 namespace LogGenius.Modules.Timeline
@@ -26,9 +26,17 @@ namespace LogGenius.Modules.Timeline
         [ObservableProperty]
         private Timeline _Timeline = new();
 
+        private static List<TimelineScaleChoice> FineScales() => new()
+        {
+            new(0.05f, 1, 5),
+            new(0.1f, 1, 10),
+            new(0.2f, 2, 10),
+            new(0.5f, 5, 10),
+        };
+
         [ObservableProperty]
         [Setting]
-        private List<TimelineScaleChoice> _TimelineScaleChoices = new()
+        private List<TimelineScaleChoice> _TimelineScaleChoices = FineScales().Concat(new TimelineScaleChoice[]
         {
             new(1, 20, 5),
             new(2, 20, 10),
@@ -45,7 +53,7 @@ namespace LogGenius.Modules.Timeline
             new(200, 3000, 20),
             new(500, 6000, 10),
             new(1000, 12000, 20),
-        };
+        }).ToList();
 
         [ObservableProperty]
         [Setting]
@@ -54,6 +62,42 @@ namespace LogGenius.Modules.Timeline
         [ObservableProperty]
         [Setting]
         bool _UsePathElementForRecordPoint = false;
+
+        public ChartMode[] Modes { get; } = Enum.GetValues<ChartMode>();
+        partial void OnTimelineScaleChoicesChanged(List<TimelineScaleChoice> value)
+        {
+            // Existing installations persist the entire scale list.
+            foreach (var choice in FineScales())
+            {
+                if (value.Any(x => x.MillisecondPerPixel == choice.MillisecondPerPixel)) continue;
+                int index = value.FindIndex(x => x.MillisecondPerPixel > choice.MillisecondPerPixel);
+                value.Insert(index < 0 ? value.Count : index, choice);
+            }
+        }
+
+        // Keep persisted IDs stable while displaying periods in duration order.
+        public record PeriodChoice(int Id, string Label);
+        public PeriodChoice[] Periods { get; } = new PeriodChoice[] {
+            new(0, "Auto"), new(9, "1 ms"), new(10, "2 ms"), new(11, "5 ms"),
+            new(1, "10 ms"), new(2, "50 ms"), new(3, "100 ms"), new(4, "500 ms"),
+            new(5, "1 s"), new(6, "5 s"), new(7, "10 s"), new(8, "1 min")
+        };
+        private static readonly int[] PeriodMs = { 0, 10, 50, 100, 500, 1000, 5000, 10000, 60000, 1, 2, 5 };
+
+        [ObservableProperty, Setting]
+        private ChartMode _Mode = ChartMode.Auto;
+
+        [ObservableProperty, Setting]
+        private int _PeriodIndex;
+
+        [ObservableProperty, Setting]
+        private bool _ReverseColors;
+
+        internal int GetPeriod(double scale) =>
+            PeriodIndex > 0 && PeriodIndex < PeriodMs.Length ? PeriodMs[PeriodIndex] :
+            scale <= 1 ? 1 : (int)Math.Round(scale * Math.Min(10, scale));
+
+        internal void Locate(PropertyRecord record) => Session.LocateEntry(record.Entry);
 
         public TimelineModule(Session Session) : base(Session)
         {
