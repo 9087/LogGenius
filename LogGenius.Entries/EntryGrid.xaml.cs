@@ -1,4 +1,4 @@
-﻿using LogGenius.Core;
+using LogGenius.Core;
 using Serilog;
 using System.Collections.ObjectModel;
 using System.Globalization;
@@ -134,24 +134,40 @@ namespace LogGenius.Modules.Entries
 
         private ScrollViewer? ScrollViewer = null;
 
+        private readonly DispatcherTimer followTimer = new(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(34)
+        };
+
         public EntryGrid()
         {
             InitializeComponent();
-            Manager.Instance.Session.EntriesRefreshed += OnEntriesRefreshed;
-        }
-
-        ~EntryGrid()
-        {
-            Manager.Instance.Session.EntriesRefreshed -= OnEntriesRefreshed;
+            Loaded += (_, _) =>
+            {
+                Manager.Instance.Session.EntriesRefreshed += OnEntriesRefreshed;
+                OnEntriesRefreshed();
+            };
+            Unloaded += (_, _) =>
+            {
+                Manager.Instance.Session.EntriesRefreshed -= OnEntriesRefreshed;
+                followTimer.Stop();
+                ScrollViewer = null;
+            };
+            followTimer.Tick += (_, _) =>
+            {
+                followTimer.Stop();
+                if (!IsScrolledToEnd || !IsVisible)
+                    return;
+                ScrollViewer ??= ModernWpf.VisualTree.FindDescendant<ScrollViewer>(PART_DataGrid);
+                ScrollViewer?.ScrollToBottom();
+            };
+            IsVisibleChanged += (_, _) => OnEntriesRefreshed();
         }
 
         private void OnEntriesRefreshed()
         {
-            if (IsScrolledToEnd)
-            {
-                ScrollViewer ??= ModernWpf.VisualTree.FindDescendant<ScrollViewer>(PART_DataGrid);
-                ScrollViewer.ScrollToBottom();
-            }
+            if (IsLoaded && IsVisible && IsScrolledToEnd && !followTimer.IsEnabled)
+                followTimer.Start();
         }
 
         private void OnDataGridSelectedCellsChanged(object Sender, SelectedCellsChangedEventArgs EventArgs)
@@ -171,7 +187,7 @@ namespace LogGenius.Modules.Entries
                 Dispatcher.BeginInvoke(() =>
                 {
                     DataGrid.ScrollIntoView(DataGrid.SelectedItem);
-                    ScrollViewer.ScrollToHorizontalOffset(LastHorizontalOffset);
+                    ScrollViewer?.ScrollToHorizontalOffset(LastHorizontalOffset);
                 });
             }
         }

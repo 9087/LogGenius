@@ -1,69 +1,57 @@
-﻿using LogGenius.Core;
+using LogGenius.Core;
+using System.Text.RegularExpressions;
 
-namespace LogGenius.Modules.Entries
+namespace LogGenius.Modules.Entries;
+
+internal sealed class EntryMatchingState
 {
-    public class EntryMatchingState
+    private readonly Regex? regex;
+    private volatile bool timedOut;
+    public string FilterPattern { get; }
+    public bool IsCaseSensitive { get; }
+    public bool IsRegex { get; }
+    public bool TimedOut => timedOut;
+
+    public EntryMatchingState(string pattern, bool sensitive, bool useRegex)
     {
-        public string FilterPattern = string.Empty;
-
-        public bool IsCaseSensitive = false;
-
-        public bool IsRegex = false;
-
-        public EntryMatchingState()
-        {
-        }
-
-        public EntryMatchingState(string FilterPattern, bool IsCaseSensitive, bool IsRegex)
-        {
-            this.FilterPattern = FilterPattern;
-            this.IsCaseSensitive = IsCaseSensitive;
-            this.IsRegex = IsRegex;
-        }
+        FilterPattern = pattern;
+        IsCaseSensitive = sensitive;
+        IsRegex = useRegex;
+        if (useRegex)
+            regex = RegexCache.Get(pattern, sensitive);
     }
 
-    public class EntryMatchingMetaData
+    public bool Matches(string text)
     {
-        public EntryMatchingState? EntryMatchingState { get; set; }
-
-        public bool Result { get; set; } = true;
-
-        public bool Test(Entry Entry, EntryMatchingState EntryMatchingState)
+        if (string.IsNullOrEmpty(FilterPattern) || timedOut)
+            return false;
+        if (!IsRegex)
+            return text.Contains(FilterPattern, IsCaseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
+        try
         {
-            if (this.EntryMatchingState == EntryMatchingState)
-            {
-                return (bool) Result!;
-            }
-            this.EntryMatchingState = EntryMatchingState;
-            if (string.IsNullOrEmpty(this.EntryMatchingState.FilterPattern))
-            {
-                Result = false;
-            }
-            else if (this.EntryMatchingState.IsRegex)
-            {
-                var Regex = RegexCache.Get(this.EntryMatchingState.FilterPattern, this.EntryMatchingState.IsCaseSensitive);
-                if (Regex == null)
-                {
-                    Result = false;
-                }
-                else
-                {
-                    Result = Regex.IsMatch(Entry.Text);
-                }
-            }
-            else
-            {
-                Result = Entry.Text.Contains(this.EntryMatchingState.FilterPattern, this.EntryMatchingState.IsCaseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
-            }
-            return (bool)Result!;
+            return regex?.IsMatch(text) == true;
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            timedOut = true;
+            return false;
         }
     }
+}
 
-    public static class EntryMatching
+internal sealed class EntryMatchingMetaData
+{
+    public EntryMatchingMetaData() { }
+    public EntryMatchingState? State;
+    public bool Result;
+
+    public bool Test(Entry entry, EntryMatchingState state)
     {
-        public static bool Test(this Entry Entry, EntryMatchingState EntryMatchingState)
+        if (State != state)
         {
-            return Entry.GetOrAddMetaData<EntryMatchingMetaData>().Test(Entry, EntryMatchingState);
+            Result = state.Matches(entry.Text);
+            State = state;
         }
+        return Result;
     }
 }

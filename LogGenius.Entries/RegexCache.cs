@@ -1,51 +1,43 @@
-﻿using System.Text.RegularExpressions;
+using System.Text.RegularExpressions;
 
-namespace LogGenius.Modules.Entries
+namespace LogGenius.Modules.Entries;
+
+internal static class RegexCache
 {
-    public class RegexCache
+    private const int Capacity = 64;
+    private static readonly Dictionary<(string, bool), Regex?> Items = new();
+    private static readonly LinkedList<(string, bool)> Recent = new();
+
+    public static Regex? Get(string pattern, bool sensitive)
     {
-        public static RegexCache Cache { get; } = new();
-
-        public string Pattern { get; private set; }
-
-        public bool CaseSensitiveEnabled { get; private set; }
-
-        public Regex? Regex { get; private set; }
-
-        public RegexCache()
+        var key = (pattern, sensitive);
+        lock (Items)
         {
-            Pattern = string.Empty;
-            CaseSensitiveEnabled = false;
-            Regex = new(Pattern);
-        }
-
-        public static Regex? Get(string Pattern, bool CaseSensitiveEnabled)
-        {
-            if (Cache.Pattern != Pattern || Cache.CaseSensitiveEnabled != CaseSensitiveEnabled)
+            if (Items.TryGetValue(key, out var cached))
             {
-                Cache.Pattern = Pattern;
-                Cache.CaseSensitiveEnabled = CaseSensitiveEnabled;
-                try
-                {
-                    int StartIndex = 0;
-                    int EndIndex = Pattern.Length;
-                    while (StartIndex < EndIndex && Pattern[StartIndex] == '|')
-                    {
-                        StartIndex++;
-                    }
-                    while (StartIndex < EndIndex && Pattern[EndIndex - 1] == '|' && Pattern[EndIndex - 2] != '\\')
-                    {
-                        EndIndex--;
-                    }
-                    Pattern = Pattern.Substring(StartIndex, EndIndex - StartIndex);
-                    Cache.Regex = new(Pattern, CaseSensitiveEnabled ? RegexOptions.None : RegexOptions.IgnoreCase);
-                }
-                catch (System.Text.RegularExpressions.RegexParseException)
-                {
-                    Cache.Regex = null;
-                }
+                Recent.Remove(key);
+                Recent.AddFirst(key);
+                return cached;
             }
-            return Cache.Regex;
+            pattern = pattern.TrimStart('|');
+            while (pattern.EndsWith('|') && !pattern.EndsWith(@"\|"))
+                pattern = pattern[..^1];
+
+            Regex? regex = null;
+            try
+            {
+                if (pattern.Length > 0)
+                    regex = new Regex(pattern, sensitive ? RegexOptions.None : RegexOptions.IgnoreCase,
+                        TimeSpan.FromMilliseconds(100));
+            }
+            catch (RegexParseException) { /* Cache invalid expressions while editing. */ }
+            if (Items.Count == Capacity)
+            {
+                Items.Remove(Recent.Last!.Value);
+                Recent.RemoveLast();
+            }
+            Recent.AddFirst(key);
+            return Items[key] = regex;
         }
     }
 }

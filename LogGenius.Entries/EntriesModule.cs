@@ -1,4 +1,4 @@
-﻿using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using LogGenius.Core;
 using System;
@@ -58,37 +58,82 @@ namespace LogGenius.Modules.Entries
 
         private void OnEntriesCleared()
         {
+            results = Array.Empty<bool>();
+            lastSnapshotEntry = null;
+            if (search != null)
+                ApplyFilter(true);
             CancelExcluding();
         }
 
-        [RelayCommand]
-        private void FilterPatternChanged()
+        private CancellationTokenSource? search;
+        private volatile EntryMatchingState EntryMatchingState;
+        private bool[] results = Array.Empty<bool>();
+        private Entry? lastSnapshotEntry;
+
+        protected override void OnPropertyChanged(PropertyChangedEventArgs args)
         {
-            FilteredEntriesViewSource.View.Refresh();
+            base.OnPropertyChanged(args);
+            if (args.PropertyName is nameof(FilterPattern) or nameof(IsCaseSensitive) or nameof(IsRegex))
+                ApplyFilter(args.PropertyName != nameof(FilterPattern));
         }
 
-        protected override void OnPropertyChanged(PropertyChangedEventArgs EventArgs)
+        internal void ApplyFilter(bool immediate)
         {
-            base.OnPropertyChanged(EventArgs);
-            switch (EventArgs.PropertyName)
+            // Startup and hosts pumping DispatcherFrame may have no synchronization context.
+            if (SynchronizationContext.Current is not DispatcherSynchronizationContext)
             {
-                case nameof(FilterPattern):
-                case nameof(IsCaseSensitive):
-                case nameof(IsRegex):
-                    lock (EntryMatchingState)
-                    {
-                        EntryMatchingState = new(FilterPattern, IsCaseSensitive, IsRegex);
-                    }
-                    break;
+                FilteredEntriesViewSource.Dispatcher.InvokeAsync(() => RunFilter(immediate));
+                return;
             }
-            switch (EventArgs.PropertyName)
+            RunFilter(immediate);
+        }
+
+        private async void RunFilter(bool immediate)
+        {
+            search?.Cancel();
+            using var request = new CancellationTokenSource();
+            search = request;
+            try
             {
-                case nameof(IsCaseSensitive):
-                case nameof(IsRegex):
-                    FilteredEntriesViewSource.View.Refresh();
-                    break;
+                var token = request.Token;
+                if (!immediate && !string.IsNullOrEmpty(FilterPattern))
+                    await Task.Delay(IsRegex ? 275 : 175, token);
+                var state = new EntryMatchingState(FilterPattern, IsCaseSensitive, IsRegex);
+                var snapshot = string.IsNullOrEmpty(FilterPattern) ? Array.Empty<Entry>() : Session.Entries.ToArray();
+                var matches = new bool[snapshot.Length];
+                if (snapshot.Length > 0)
+                {
+                    await Task.Run(() =>
+                    {
+                        for (int i = 0; i < snapshot.Length; i++)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            matches[i] = state.Matches(snapshot[i].Text);
+                            if (state.TimedOut)
+                                break;
+                        }
+                    }, token);
+                }
+                token.ThrowIfCancellationRequested();
+                results = matches;
+                lastSnapshotEntry = snapshot.LastOrDefault();
+                EntryMatchingState = state;
+                OnPropertyChanged(nameof(AppliedPattern));
+                OnPropertyChanged(nameof(FilterLabel));
+                FilteredEntriesViewSource.View.Refresh();
+                if (state.TimedOut)
+                    Serilog.Log.Warning("Filtering paused after a regex timeout. Edit the expression to retry.");
+            }
+            catch (OperationCanceledException) when (request.IsCancellationRequested) { }
+            finally
+            {
+                if (search == request)
+                    search = null;
             }
         }
+
+        public string FilterLabel => EntryMatchingState?.TimedOut == true ? "Regex timeout" : "Text Filter:";
+        public string AppliedPattern => EntryMatchingState?.FilterPattern ?? string.Empty;
 
         private void OnFiltering(object sender, FilterEventArgs e)
         {
@@ -102,7 +147,13 @@ namespace LogGenius.Modules.Entries
                         return;
                     }
                 }
-                e.Accepted = Entry.Test(EntryMatchingState);
+                // Only the unfinished last row can be replaced after a snapshot.
+                var state = EntryMatchingState;
+                int index = (int)Entry.Line - 1;
+                e.Accepted = !state.TimedOut && !string.IsNullOrEmpty(state.FilterPattern) &&
+                    (index >= 0 && (index < results.Length - 1 ||
+                        (index == results.Length - 1 && Entry == lastSnapshotEntry))
+                    ? results[index] : Entry.GetOrAddMetaData<EntryMatchingMetaData>().Test(Entry, state));
             }
             else
             {
@@ -336,13 +387,20 @@ namespace LogGenius.Modules.Entries
             FilteredEntriesViewSource.View.Refresh();
         }
 
-        private EntryMatchingState EntryMatchingState;
-
-        private void OnEntryCreated(Entry Entry)
+        private void OnEntryCreated(Entry entry)
         {
-            lock (EntryMatchingState)
+            var state = EntryMatchingState;
+            if (!string.IsNullOrEmpty(state.FilterPattern))
             {
-                Entry.Test(EntryMatchingState);
+                bool wasPaused = state.TimedOut;
+                entry.GetOrAddMetaData<EntryMatchingMetaData>().Test(entry, state);
+                if (!wasPaused && state.TimedOut)
+                    FilteredEntriesViewSource.Dispatcher.InvokeAsync(() =>
+                    {
+                        if (state != EntryMatchingState) return;
+                        OnPropertyChanged(nameof(FilterLabel));
+                        FilteredEntriesViewSource.View.Refresh();
+                    });
             }
         }
     }

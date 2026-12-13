@@ -1,4 +1,4 @@
-﻿using LogGenius.Core;
+using LogGenius.Core;
 using System.Globalization;
 using System.Windows.Controls;
 using System.Windows.Data;
@@ -75,6 +75,7 @@ namespace LogGenius.Modules.Entries
 
         private void OnFilterPatternAutoSuggestBoxQuerySubmitted(ModernWpf.Controls.AutoSuggestBox Sender, ModernWpf.Controls.AutoSuggestBoxQuerySubmittedEventArgs EventArgs)
         {            
+            EntriesModule.Instance.ApplyFilter(true);
             PART_FilterPatternAutoSuggestBox.IsSuggestionListOpen = false;
             EntriesModule.Instance.UpdateFilterPatternSuggestion(PART_FilterPatternAutoSuggestBox.Text);
         }

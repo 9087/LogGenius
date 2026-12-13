@@ -1,4 +1,4 @@
-﻿using CommunityToolkit.Mvvm.ComponentModel;
+using CommunityToolkit.Mvvm.ComponentModel;
 using LogGenius.Core;
 using System.Collections.ObjectModel;
 using System.Globalization;
@@ -25,20 +25,36 @@ namespace LogGenius.Modules.Entries
         [NotifyPropertyChangedFor(nameof(Foreground))]
         private Color _ForegroundColor = Color.FromRgb(0, 0, 0);
 
-        public Brush Foreground => new SolidColorBrush(ForegroundColor);
+        public Brush Foreground => GetBrush(ref foreground, ForegroundColor);
 
         [ObservableProperty]
         [NotifyPropertyChangedFor(nameof(Background))]
         private Color _BackgroundColor = Color.FromRgb(255, 255, 255);
 
-        public Brush Background => new SolidColorBrush(BackgroundColor);
+        public Brush Background => GetBrush(ref background, BackgroundColor);
 
         [ObservableProperty]
         private FontWeight _FontWeight = new FontWeight();
 
+        private EntryMatchingState? matcher;
+        private SolidColorBrush? foreground, background;
+
+        private static Brush GetBrush(ref SolidColorBrush? brush, Color color)
+        {
+            if (brush == null || brush.Color != color)
+            {
+                brush = new SolidColorBrush(color);
+                brush.Freeze();
+            }
+            return brush;
+        }
+
         public bool Test(Entry Entry)
         {
-            return Entry.Test(new(FilterPattern, IsCaseSensitive, IsRegex));
+            if (matcher == null || matcher.FilterPattern != FilterPattern ||
+                matcher.IsCaseSensitive != IsCaseSensitive || matcher.IsRegex != IsRegex)
+                matcher = new(FilterPattern, IsCaseSensitive, IsRegex);
+            return matcher.Matches(Entry.Text);
         }
     }
 

@@ -1,4 +1,4 @@
-﻿using LogGenius.Core;
+using LogGenius.Core;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
@@ -141,12 +141,29 @@ namespace LogGenius.Modules.Entries
             }
         }
 
+        private (string, bool)? timedOutPattern;
+
         private void UpdateHighlightText()
         {
-            PART_TextBlock.Inlines.Clear();
-            if (string.IsNullOrEmpty(HighlightText) || Text.Length > EntriesModule.Instance.MaximumFilteringHighlightTextLength)
+            if (timedOutPattern != (HighlightText, HighlightTextCaseSensitiveEnabled))
+                timedOutPattern = null;
+            try
             {
-                PART_TextBlock.Inlines.Add(Text);
+                RenderHighlight();
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                timedOutPattern = (HighlightText, HighlightTextCaseSensitiveEnabled);
+                PART_TextBlock.Text = Text;
+            }
+        }
+
+        private void RenderHighlight()
+        {
+            PART_TextBlock.Inlines.Clear();
+            if ((HighlightTextRegexEnabled && timedOutPattern != null) || string.IsNullOrEmpty(HighlightText) || Text.Length > EntriesModule.Instance.MaximumFilteringHighlightTextLength)
+            {
+                PART_TextBlock.Text = Text;
                 return;
             }
             List<InlineInfo> InlineInfos = new();
@@ -194,6 +211,11 @@ namespace LogGenius.Modules.Entries
                         InlineInfos.Add(new(Text.Substring(StartPosition, Text.Length - StartPosition), false));
                     }
                 }
+            }
+            if (!InlineInfos.Exists(info => info.Highlighted && info.Text.Length > 0))
+            {
+                PART_TextBlock.Text = Text;
+                return;
             }
             var BackgroundBrush = HighlightTextBackgroundBrush?.Clone();
             if (BackgroundBrush != null)
