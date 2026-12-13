@@ -1,4 +1,4 @@
-﻿using LogGenius.Core;
+using LogGenius.Core;
 using Serilog;
 using System.Windows;
 
@@ -6,6 +6,8 @@ namespace LogGenius
 {
     public partial class App : Application
     {
+        private PerformanceReport? report;
+
         protected override void OnStartup(StartupEventArgs e)
         {
             Log.Logger = new LoggerConfiguration()
@@ -33,11 +35,23 @@ namespace LogGenius
                 base.OnStartup(e);
                 Manager.Instance.RegisterFromAssemblies(new Uri(AppDomain.CurrentDomain.BaseDirectory));
                 Manager.Instance.StartUp();
-                if (e.Args.Length != 0)
+                string? file = null, output = null;
+                for (int i = 0; i < e.Args.Length; i++)
                 {
-                    Log.Information($"Open file {e.Args[0]}");
-                    Manager.Instance.Session.OpenFile(e.Args[0]);
+                    if (e.Args[i] == "--perf")
+                        output ??= $"perf-{DateTime.Now:yyyyMMdd-HHmmss}.csv";
+                    else if (e.Args[i] == "--perf-output" && i + 1 < e.Args.Length)
+                        output = e.Args[++i];
+                    else
+                        file ??= e.Args[i];
                 }
+                if (output != null)
+                {
+                    try { report = new PerformanceReport(Manager.Instance.Session, Dispatcher, output); }
+                    catch (Exception ex) { Log.Error(ex, "Cannot start performance reporting"); }
+                }
+                if (file != null)
+                    Manager.Instance.Session.OpenFile(file);
             }
             catch (Exception Exception)
             {
@@ -48,6 +62,7 @@ namespace LogGenius
 
         protected override void OnExit(ExitEventArgs e)
         {
+            report?.Dispose();
             Manager.Instance.SaveSettings();
             base.OnExit(e);
         }

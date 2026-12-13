@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Text;
 
 namespace LogGenius.StressTest;
@@ -8,17 +8,55 @@ internal class Program
     static void Main(string[] args)
     {
         int intervalMs = 1;
+        int burst = 1, padding = 0, splitMs = 0, flushEvery = 1000;
         string? outputDir = null;
         string fileName = "StressTest.log";
         int? totalCount = null;
 
+        int preset = Array.IndexOf(args, "--scenario");
+        string scenario = preset < 0 ? "custom" : args.ElementAtOrDefault(preset + 1) ?? "";
+        if (preset >= 0)
+        {
+            switch (scenario)
+            {
+                case "steady": totalCount = 60000; break;
+                case "burst": burst = 10000; intervalMs = 1000; totalCount = 600000; break;
+                case "large-file": intervalMs = 0; totalCount = 1000000; break;
+                case "long-line": padding = 100000; totalCount = 1000; break;
+                case "endurance": totalCount = 3600000; break;
+                case "timeline": burst = 100; intervalMs = 10; totalCount = 100000; break;
+                case "filtering": burst = 500; intervalMs = 50; totalCount = 200000; break;
+                case "background": burst = 5000; intervalMs = 500; totalCount = 600000; break;
+                default:
+                    Console.Error.WriteLine("Unknown scenario. See --help.");
+                    Environment.ExitCode = 2;
+                    return;
+            }
+        }
+
         for (int i = 0; i < args.Length; i++)
         {
+            if (i == preset) { i++; continue; }
             switch (args[i])
             {
-                case "--interval" or "-i" when i + 1 < args.Length:
-                    if (int.TryParse(args[++i], out int parsed) && parsed > 0)
-                        intervalMs = parsed;
+                case "--interval" or "-i" or "--burst" or "--padding" or "--split-ms" or "--flush" or "--count" or "-n":
+                    string option = args[i];
+                    int min = option is "--burst" or "--flush" or "--count" or "-n" ? 1 : 0;
+                    if (++i >= args.Length || !int.TryParse(args[i], out int value) || value < min)
+                    {
+                        Console.Error.WriteLine($"Expected integer >= {min} for {option}");
+                        Environment.ExitCode = 2;
+                        return;
+                    }
+                    switch (option)
+                    {
+                        case "--burst": burst = value; break;
+                        case "--padding": padding = value; break;
+                        case "--split-ms": splitMs = value; break;
+                        case "--flush": flushEvery = value; break;
+                        case "--count" or "-n": totalCount = value; break;
+                        default: intervalMs = value; break;
+                    }
                     break;
                 case "--output" or "-o" when i + 1 < args.Length:
                     outputDir = args[++i];
@@ -26,12 +64,12 @@ internal class Program
                 case "--file" or "-f" when i + 1 < args.Length:
                     fileName = args[++i];
                     break;
-                case "--count" or "-n" when i + 1 < args.Length:
-                    if (int.TryParse(args[++i], out int c) && c > 0)
-                        totalCount = c;
-                    break;
                 case "--help" or "-h":
                     PrintHelp();
+                    return;
+                default:
+                    Console.Error.WriteLine($"Unknown or incomplete option: {args[i]}");
+                    Environment.ExitCode = 2;
                     return;
             }
         }
@@ -56,7 +94,8 @@ internal class Program
         var sw = Stopwatch.StartNew();
         var random = new Random(42);
         long lineNumber = 0;
-        long nextFlushLine = 1000;
+        string suffix = new string('x', padding);
+        using var stop = new CancellationTokenSource();
 
         string[] categories = { "Engine", "Renderer", "Physics", "Audio", "Network", "AI", "Animation", "Input", "Scripting", "AssetManager" };
         string[] severities = { "Log", "Warning", "Error", "Verbose", "VeryVerbose" };
@@ -72,14 +111,13 @@ internal class Program
 
         Console.CancelKeyPress += (_, e) =>
         {
-            e.Cancel = false;
-            writer.Flush();
-            Console.WriteLine($"\nStopped. Wrote {lineNumber} lines.");
+            e.Cancel = true;
+            stop.Cancel();
         };
 
         Console.WriteLine("Writing logs...");
 
-        while (!totalCount.HasValue || lineNumber < totalCount.Value)
+        while (!stop.IsCancellationRequested && (!totalCount.HasValue || lineNumber < totalCount.Value))
         {
             var now = startTime + sw.Elapsed;
             double elapsedSeconds = sw.Elapsed.TotalSeconds;
@@ -99,35 +137,31 @@ internal class Program
             writer.Write(": ");
             writer.Write(severity);
             writer.Write(": ");
-            writer.WriteLine(msgValue);
-
-            lineNumber++;
-
-            if (lineNumber >= nextFlushLine)
+            if (splitMs > 0)
             {
                 writer.Flush();
-                nextFlushLine = lineNumber + 1000;
-
-                if (lineNumber % 10000 == 0)
-                    Console.Write($"\r  Lines written: {lineNumber}");
+                stop.Token.WaitHandle.WaitOne(splitMs);
             }
+            writer.Write(msgValue);
+            if (scenario == "timeline")
+                writer.Write($" {{Load={lineNumber % 101}}} {{Queue={random.Next(500)}}}");
+            writer.WriteLine(suffix);
+            lineNumber++;
 
-            if (intervalMs > 0)
+            if (lineNumber % flushEvery == 0 || (burst > 1 && lineNumber % burst == 0))
+                writer.Flush();
+
+            // Absolute deadlines avoid accumulating timer drift. Catch up after coarse OS sleeps.
+            if (intervalMs > 0 && lineNumber % burst == 0 && lineNumber != totalCount)
             {
-                if (intervalMs < 16)
-                {
-                    var target = sw.ElapsedMilliseconds + intervalMs;
-                    while (sw.ElapsedMilliseconds < target)
-                        Thread.SpinWait(100);
-                }
-                else
-                {
-                    Thread.Sleep(intervalMs);
-                }
+                long remaining = lineNumber / burst * intervalMs - sw.ElapsedMilliseconds;
+                if (remaining > 0)
+                    stop.Token.WaitHandle.WaitOne((int)Math.Min(remaining, int.MaxValue));
             }
         }
 
         writer.Flush();
+        Console.WriteLine($"{lineNumber / sw.Elapsed.TotalSeconds:F0} lines/s, {writer.BaseStream.Length} bytes");
         Console.WriteLine($"\nDone. Wrote {lineNumber} lines to {filePath}");
     }
 
@@ -166,7 +200,12 @@ internal class Program
             "Usage: LogGenius.StressTest [options]\n" +
             "\n" +
             "Options:\n" +
-            "  -i, --interval <ms>     Log output interval in milliseconds (default: 1)\n" +
+            "  --scenario <name>       steady, burst, large-file, long-line, endurance, timeline, filtering, background\n" +
+            "  -i, --interval <ms>     Milliseconds per burst (default: 1, 0 = unlimited)\n" +
+            "  --burst <lines>         Lines per burst (default: 1)\n" +
+            "  --padding <chars>       Extra characters per line (default: 0)\n" +
+            "  --split-ms <ms>         Flush each prefix and pause before its message\n" +
+            "  --flush <lines>         Flush every N lines (default: 1000, also after multi-line bursts)\n" +
             "  -o, --output <dir>      Output directory (default: executable directory)\n" +
             "  -f, --file <name>       Output file name (default: StressTest.log)\n" +
             "  -n, --count <number>    Total number of lines to write (default: unlimited)\n" +
