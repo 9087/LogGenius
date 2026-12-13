@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 
 namespace LogGenius.Core
 {
@@ -11,49 +11,38 @@ namespace LogGenius.Core
 
         public bool LastFinished => LineBuilder.Length == 0;
 
+        private bool SkipLf;
+
         public List<Entry> Push(Memory<char> Buffer, int Length)
         {
-            List<Entry> Entries = new();
-            for (int Index = 0; Index < Length; Index++)
+            List<Entry> entries = new();
+            foreach (char ch in Buffer.Span[..Length])
             {
-                bool NewLine = false;
-                if (LineBuilder.Length > 0)
+                if (SkipLf)
                 {
-                    int LastIndex = LineBuilder.Length - 1;
-                    if (LineBuilder[LastIndex] == LF)
-                    {
-                        LineBuilder.Remove(LastIndex, 1);
-                        NewLine = true;
-                    }
-                    else if (LineBuilder[LastIndex] == CR)
-                    {
-                        LineBuilder.Remove(LastIndex, 1);
-                        NewLine = true;
-                        if (Buffer.Span[Index] == LF)
-                        {
-                            Index++;
-                        }
-                    }
+                    SkipLf = false;
+                    if (ch == LF)
+                        continue;
                 }
-                if (NewLine)
+                if (ch == CR || ch == LF)
                 {
-                    Entries.Add(new(LineBuilder.ToString()));
-                    LineBuilder.Length = 0;
+                    entries.Add(new Entry(LineBuilder.ToString()));
+                    LineBuilder.Clear();
+                    SkipLf = ch == CR;
                 }
-                if (Index < Length)
+                else
                 {
-                    LineBuilder.Append(Buffer.Span[Index]);
+                    LineBuilder.Append(ch);
                 }
             }
             if (!LastFinished)
-            {
-                Entries.Add(new(LineBuilder.ToString()));
-            }
-            return Entries;
+                entries.Add(new Entry(LineBuilder.ToString()));
+            return entries;
         }
 
         public void Clear()
         {
+            SkipLf = false;
             LineBuilder.Clear();
         }
     }

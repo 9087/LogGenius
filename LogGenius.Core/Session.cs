@@ -1,4 +1,4 @@
-﻿using System.Collections.ObjectModel;
+using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.Diagnostics;
 using System.IO;
@@ -88,7 +88,12 @@ namespace LogGenius.Core
 
         private readonly object PendingEntriesLock = new();
 
-        private bool IsFlushScheduled = false;
+        private long Generation;
+        private long DisplayGeneration;
+        private Entry? PendingPreview;
+        private Entry? VisiblePreview;
+
+        private volatile bool IsFlushScheduled = false;
 
         private DispatcherTimer? FlushTimer;
 
@@ -103,7 +108,7 @@ namespace LogGenius.Core
             FlushTimer.Tick += OnFlushTimerTick;
         }
 
-        public Session(string FilePath)
+        public Session(string FilePath) : this()
         {
             OpenFile(FilePath);
         }
@@ -144,9 +149,10 @@ namespace LogGenius.Core
             {
                 this.FilePath = FilePath;
                 var Stream = new FileStream(FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                this.Reader = new StreamReader(Stream);
+                this.Reader = new StreamReader(Stream, leaveOpen: true);
                 this.UpdatingTaskCancellationTokenSource = new();
-                this.UpdatingTask = Task.Run(() => Update(this.UpdatingTaskCancellationTokenSource.Token));
+                var token = UpdatingTaskCancellationTokenSource.Token;
+                this.UpdatingTask = Task.Run(() => Update(token));
             }
             catch (Exception)
             {
@@ -160,41 +166,30 @@ namespace LogGenius.Core
         [RelayCommand]
         public void CloseFile()
         {
-            if (!IsFileOpened)
+            UpdatingTaskCancellationTokenSource?.Cancel();
+            try
             {
-                return;
+                UpdatingTask?.GetAwaiter().GetResult();
             }
-            if (this.UpdatingTask != null)
+            catch (OperationCanceledException) when (UpdatingTaskCancellationTokenSource?.IsCancellationRequested == true)
             {
-                Debug.Assert(this.UpdatingTaskCancellationTokenSource != null);
-                this.UpdatingTaskCancellationTokenSource.Cancel();
-                this.UpdatingTaskCancellationTokenSource = null;
-                this.UpdatingTask.Wait();
-                this.UpdatingTask.Dispose();
-                this.UpdatingTask = null;
+                // Normal shutdown during a read or polling delay.
             }
-            if (this.Reader != null)
+            finally
             {
-                this.Reader.Dispose();
-                this.Reader = null;
-            }
-            // Drain pending entries and stop the flush timer
-            FlushPendingEntries();
-            FlushTimer?.Stop();
-            IsFlushScheduled = false;
-            lock (PendingEntriesLock)
-            {
-                PendingEntries.Clear();
-            }
-            if (Entries.Count != 0)
-            {
+                UpdatingTask = null;
+                UpdatingTaskCancellationTokenSource?.Dispose();
+                UpdatingTaskCancellationTokenSource = null;
+                Reader?.BaseStream.Dispose();
+                Reader?.Dispose();
+                Reader = null;
                 ClearEntries();
+                FilePath = null;
             }
-            this.FilePath = null;
             OnPropertyChanged(nameof(IsFileOpened));
         }
 
-        private void PushBackEntriesInMainThread(List<Entry> Entries)
+        private void PushBackEntriesInMainThread(List<Entry> Entries, Entry? preview)
         {
             using (
                 var _ = Entries.Count >= CoreModule.Instance.BatchOperationThreshold
@@ -202,26 +197,29 @@ namespace LogGenius.Core
                     : null
             )
             {
+                if (VisiblePreview != null)
+                    this.Entries.RemoveAt(this.Entries.Count - 1);
+                VisiblePreview = preview;
                 for (int I = 0; I < Entries.Count; I++)
                 {
                     Entries[I].Line = (uint)this.Entries.Count + 1;
                     this.Entries.Add(Entries[I]);
                 }
+                if (preview != null)
+                {
+                    preview.Line = (uint)this.Entries.Count + 1;
+                    this.Entries.Add(preview);
+                }
             }
             OnPropertyChanged(nameof(this.Entries));
-            EntriesAdded?.Invoke(Entries);
-            EntriesRefreshed?.Invoke();
-        }
-
-        private void PopBackEntryInMainThread()
-        {
-            Entries.RemoveAt(Entries.Count - 1);
-            OnPropertyChanged(nameof(Entries));
+            if (Entries.Count > 0)
+                EntriesAdded?.Invoke(Entries);
             EntriesRefreshed?.Invoke();
         }
 
         protected void ClearEntriesInMainThread()
         {
+            VisiblePreview = null;
             Entries.Clear();
             OnPropertyChanged(nameof(this.Entries));
             EntriesCleared?.Invoke();
@@ -236,7 +234,7 @@ namespace LogGenius.Core
         /// avoiding a backlog of Dispatcher.InvokeAsync operations when the
         /// window is backgrounded for a long time.
         /// </summary>
-        private void PushBackEntries(List<Entry> Entries)
+        private void PushBackEntries(List<Entry> Entries, bool partial = false, bool debug = false)
         {
             if (Entries.Count == 0)
             {
@@ -251,10 +249,20 @@ namespace LogGenius.Core
 
             lock (PendingEntriesLock)
             {
+                // Keep the unfinished tail out of committed timeline records.
+                if (!debug)
+                {
+                    PendingPreview = partial ? Entries[^1] : null;
+                    if (partial)
+                        Entries.RemoveAt(Entries.Count - 1);
+                }
                 PendingEntries.AddRange(Entries);
+                if (!IsFlushScheduled)
+                {
+                    IsFlushScheduled = true;
+                    FlushTimer?.Dispatcher.InvokeAsync(ScheduleFlush);
+                }
             }
-
-            ScheduleFlush();
         }
 
         /// <summary>
@@ -279,11 +287,10 @@ namespace LogGenius.Core
 
         private void ScheduleFlush()
         {
-            if (IsFlushScheduled)
+            if (!IsFlushScheduled)
             {
                 return;
             }
-            IsFlushScheduled = true;
             if (FlushTimer != null && !FlushTimer.IsEnabled)
             {
                 // Use the active-interval from CoreModule as the initial rate;
@@ -299,7 +306,7 @@ namespace LogGenius.Core
 
             lock (PendingEntriesLock)
             {
-                if (PendingEntries.Count == 0)
+                if (PendingEntries.Count == 0 && PendingPreview == VisiblePreview)
                 {
                     FlushTimer?.Stop();
                     IsFlushScheduled = false;
@@ -309,46 +316,53 @@ namespace LogGenius.Core
 
         /// <summary>
         /// Drains all pending entries as a single bulk push on the UI thread
-        /// at Background priority so rendering and input are not blocked.
+        /// when the timer ticks or the window becomes active.
         /// </summary>
         private void FlushPendingEntries()
         {
             List<Entry> entriesToPush;
+            Entry? preview;
+            long generation;
             lock (PendingEntriesLock)
             {
-                if (PendingEntries.Count == 0)
+                if (DisplayGeneration != Generation ||
+                    (PendingEntries.Count == 0 && PendingPreview == VisiblePreview))
                 {
                     return;
                 }
+                generation = Generation;
+                preview = PendingPreview;
                 entriesToPush = new List<Entry>(PendingEntries);
                 PendingEntries.Clear();
             }
 
-            Application.Current?.Dispatcher.InvokeAsync(
-                () => PushBackEntriesInMainThread(entriesToPush),
-                DispatcherPriority.Background);
+            // The timer and activation callbacks already run on the UI thread.
+            if (generation == Interlocked.Read(ref Generation))
+                PushBackEntriesInMainThread(entriesToPush, preview);
         }
 
         #endregion
 
-        private void PopBackEntry()
-        {
-            _ = Application.Current?.Dispatcher.InvokeAsync(() => PopBackEntryInMainThread());
-        }
-
         private void ClearEntries()
         {
-            // Discard all pending entries so stale entries are not pushed after clear
             lock (PendingEntriesLock)
             {
+                long generation = Interlocked.Increment(ref Generation);
                 PendingEntries.Clear();
+                PendingPreview = null;
+                IsFlushScheduled = false;
+                FlushTimer?.Dispatcher.InvokeAsync(() =>
+                {
+                    if (generation != Interlocked.Read(ref Generation))
+                        return;
+                    DisplayGeneration = generation;
+                    FlushTimer.Stop();
+                    ClearEntriesInMainThread();
+                });
             }
-            FlushTimer?.Stop();
-            IsFlushScheduled = false;
-            _ = Application.Current?.Dispatcher.InvokeAsync(() => ClearEntriesInMainThread());
         }
 
-        private async void Update(CancellationToken UpdatingTaskCancellationToken)
+        private async Task Update(CancellationToken UpdatingTaskCancellationToken)
         {
             Debug.Assert(this.Reader != null);
             Memory<char> Buffer = new(new char[this.BufferSize]);
@@ -360,23 +374,24 @@ namespace LogGenius.Core
                 {
                     ClearEntries();
                     Generator.Clear();
-                    this.Reader.BaseStream.Position = 0;
+                    var stream = Reader.BaseStream;
+                    Reader.Dispose();
+                    stream.Position = 0;
+                    Reader = new StreamReader(stream, leaveOpen: true);
+                    // Recreate the decoder and repeat BOM detection after truncation.
                 }
                 TotalLength = this.Reader.BaseStream.Length;
                 if (!Reader.EndOfStream)
                 {
-                    int Length = await Reader.ReadAsync(Buffer);
-                    if (!Generator.LastFinished)
-                    {
-                        PopBackEntry();
-                    }
-                    PushBackEntries(Generator.Push(Buffer, Length));
+                    int Length = await Reader.ReadAsync(Buffer, UpdatingTaskCancellationToken);
+                    var entries = Generator.Push(Buffer, Length);
+                    PushBackEntries(entries, partial: !Generator.LastFinished);
                 }
                 else
                 {
-                    await Task.Delay(Interval);
+                    await Task.Delay(Interval, UpdatingTaskCancellationToken);
                 }
-                await TryGenerateDebugEntries();
+                await TryGenerateDebugEntries(UpdatingTaskCancellationToken);
             }
         }
 
@@ -395,7 +410,7 @@ namespace LogGenius.Core
             }
         }
 
-        private async Task TryGenerateDebugEntries()
+        private async Task TryGenerateDebugEntries(CancellationToken token)
         {
             lock (IsDebugEntriesRequestedLock)
             {
@@ -416,8 +431,8 @@ namespace LogGenius.Core
                     var Text = $"{DateTime.Now.ToString("[yyyy.MM.dd-hh.mm.ss:fff][0] ") + "{A=" + Index + "}"}";
                     Entries.Add(new Entry(Text));
                 }
-                PushBackEntries(Entries);
-                await Task.Delay(1000 / FrameRate);
+                PushBackEntries(Entries, debug: true);
+                await Task.Delay(1000 / FrameRate, token);
             }
         }
     }
