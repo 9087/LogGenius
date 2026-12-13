@@ -1,4 +1,4 @@
-﻿using LogGenius.Core;
+using LogGenius.Core;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
@@ -31,7 +31,7 @@ namespace LogGenius.Modules.Timeline
                 {
                     OldTimeline.PropertyChanged -= TrackView.OnTimelinePropertyChanged;
                 }
-                if (EventArgs.NewValue is Timeline NewTimeline)
+                if (TrackView.IsLoaded && EventArgs.NewValue is Timeline NewTimeline)
                 {
                     NewTimeline.PropertyChanged += TrackView.OnTimelinePropertyChanged;
                 }
@@ -42,7 +42,7 @@ namespace LogGenius.Modules.Timeline
         {
             if (EventArgs.PropertyName == nameof(Timeline.MillisecondPerPixel))
             {
-                UpdateCurves(false);
+                UpdateCurves();
             }
         }
 
@@ -67,8 +67,8 @@ namespace LogGenius.Modules.Timeline
                 {
                     OldTrack.RecordAdded -= TrackView.OnTrackRecordAdded;
                 }
-                TrackView.UpdateCurves(false);
-                if (EventArgs.NewValue is Track NewTrack)
+                TrackView.UpdateCurves();
+                if (TrackView.IsLoaded && EventArgs.NewValue is Track NewTrack)
                 {
                     NewTrack.RecordAdded += TrackView.OnTrackRecordAdded;
                 }
@@ -92,7 +92,7 @@ namespace LogGenius.Modules.Timeline
         {
             if (Object is TrackView TrackView)
             {
-                TrackView.UpdateCurves(false);
+                TrackView.UpdateCurves();
             }
         }
 
@@ -164,31 +164,28 @@ namespace LogGenius.Modules.Timeline
             RecordMarkButtonStyle = TryFindResource("RecordMarkButtonStyle") as Style;
 
             UpdateCurvesDebouncer = Debouncer.Create(() => { UpdateCurvesInternal(); });
-        }
-
-        ~TrackView()
-        {
-            if (Track != null)
+            Loaded += (_, _) =>
             {
-                Track.RecordAdded -= OnTrackRecordAdded;
-                Track = null;
-            }
-            if (Timeline != null)
+                if (Track != null) Track.RecordAdded += OnTrackRecordAdded;
+                if (Timeline != null) Timeline.PropertyChanged += OnTimelinePropertyChanged;
+                UpdateCurves();
+            };
+            Unloaded += (_, _) =>
             {
-                Timeline.PropertyChanged -= OnTimelinePropertyChanged;
-                Timeline = null;
-            }
+                if (Track != null) Track.RecordAdded -= OnTrackRecordAdded;
+                if (Timeline != null) Timeline.PropertyChanged -= OnTimelinePropertyChanged;
+            };
         }
 
         protected void OnTrackRecordAdded(PropertyRecord Record)
         {
-            UpdateCurves(true);
+            UpdateCurves();
         }
 
         protected override void OnRenderSizeChanged(SizeChangedInfo SizeInfo)
         {
             base.OnRenderSizeChanged(SizeInfo);
-            UpdateCurves(true);
+            UpdateCurves();
         }
 
         private int FindEarliestKeyFrameIndexAfterTime(DateTime Time, int StartIndex, int EndIndex)
@@ -219,25 +216,41 @@ namespace LogGenius.Modules.Timeline
 
         private Debouncer UpdateCurvesDebouncer;
 
-        private void UpdateCurves(bool Async)
+        private void UpdateCurves()
         {
-            if (Async)
-            {
+            if (IsLoaded)
                 UpdateCurvesDebouncer.Schedule();
-            }
-            else
-            {
-                UpdateCurvesDebouncer.ExecuteImmediately();
-            }
         }
 
         private List<Button> ButtonCache = new();
 
+        // Keep extrema and endpoints in their original order inside each screen pixel.
+        private static void ReduceBucket(List<(double X, PropertyRecord Record)> points, int start)
+        {
+            int last = points.Count - 1;
+            if (last - start < 4)
+                return;
+            int min = start, max = start;
+            for (int i = start + 1; i <= last; i++)
+            {
+                if (points[i].Record.Value < points[min].Record.Value) min = i;
+                if (points[i].Record.Value > points[max].Record.Value) max = i;
+            }
+            int write = start + 1;
+            for (int i = start + 1; i <= last; i++)
+                if (i == min || i == max || i == last)
+                    points[write++] = points[i];
+            points.RemoveRange(write, points.Count - write);
+        }
+
         private void UpdateCurvesInternal()
         {
+            if (!IsLoaded) return;
             PART_Canvas.Children.Clear();
-            if (Track == null || this.Timeline == null)
+            if (Track == null || Track.KeyFrames.Count == 0 || this.Timeline?.InitialTime == null)
             {
+                PART_ButtonCacheCanvas.Children.Clear();
+                ButtonCache.Clear();
                 return;
             }
             var Timeline = (Timeline)this.Timeline!;
@@ -266,138 +279,103 @@ namespace LogGenius.Modules.Timeline
             }
 
             int VisibleFirstIndex = Math.Max(0, EarliestKeyFrameIndex - 1);
-            int VisibleLastIndex = Track.KeyFrames.Count - 1;
-
-            bool UsePathElementForLineChart = TimelineModule.Instance.UsePathElementForLineChart;
-            bool UsePathElementForRecordPoint = TimelineModule.Instance.UsePathElementForRecordPoint;
-
-            // Line Chart
+            var right = Timeline.GetTimeByHorizontal(PART_Canvas.ActualWidth, Offset)!.Value;
+            int end = FindEarliestKeyFrameIndexAfterTime(right);
+            var points = new List<(double X, PropertyRecord Record)>();
+            int bucket = 0;
+            double pixel = double.NaN;
+            for (int i = VisibleFirstIndex; i <= end; i++)
             {
-                var FirstKeyFrame = (KeyFrame)Track.KeyFrames[VisibleFirstIndex]!;
-                var FirstTime = FirstKeyFrame.DateTime;
-                var HeadRecord = (PropertyRecord)FirstKeyFrame.Records.Last()!;
-
-                var PathFigure = new PathFigure()
+                var frame = Track.KeyFrames[i];
+                double x = Timeline.GetHorizontalByTime(frame.DateTime, Offset);
+                if (Math.Floor(x) != pixel)
                 {
-                    StartPoint = new Point()
-                    {
-                        X = Timeline.GetHorizontalByTime(FirstTime, Offset),
-                        Y = GetVerticalByValue(HeadRecord.Value),
-                    },
-                };
-
-                for (int Index = VisibleFirstIndex; Index < VisibleLastIndex; Index++)
-                {
-                    var PreviousKeyFrame = (KeyFrame)Track.KeyFrames[Index]!;
-                    var LastTime = PreviousKeyFrame.DateTime;
-                    var LastRecord = (PropertyRecord)PreviousKeyFrame.Records.Last()!;
-                    var CurrentKeyFrame = (KeyFrame)Track.KeyFrames[Index + 1]!;
-
-                    bool Finished = false;
-                    foreach (PropertyRecord CurrentRecord in CurrentKeyFrame.Records)
-                    {
-                        var X2 = Timeline.GetHorizontalByTime(CurrentKeyFrame.DateTime, Offset);
-                        var Y2 = GetVerticalByValue(CurrentRecord.Value);
-
-                        if (UsePathElementForLineChart)
-                        {
-                            PathFigure.Segments.Add(new LineSegment(new Point(X2, Y2), true));
-                        }
-                        else
-                        {
-                            var X1 = Timeline.GetHorizontalByTime(LastTime, Offset);
-                            var Y1 = GetVerticalByValue(LastRecord.Value);
-                            PART_Canvas.Children.Add(
-                                new Line()
-                                {
-                                    X1 = X1,
-                                    Y1 = Y1,
-                                    X2 = X2,
-                                    Y2 = Y2,
-                                    Stroke = new SolidColorBrush(Colors.Gray),
-                                    StrokeThickness = 2,
-                                }
-                            );
-                        }
-
-                        LastTime = CurrentKeyFrame.DateTime;
-                        LastRecord = CurrentRecord;
-                        Finished |= X2 > this.PART_Canvas.ActualWidth;
-                    }
-                    if (Finished)
-                    {
-                        VisibleLastIndex = Index + 1;
-                        break;
-                    }
+                    ReduceBucket(points, bucket);
+                    bucket = points.Count;
+                    pixel = Math.Floor(x);
                 }
-                if (UsePathElementForLineChart)
+                foreach (var record in frame.Records)
+                    points.Add((x, record));
+            }
+            ReduceBucket(points, bucket);
+
+            var usePath = TimelineModule.Instance.UsePathElementForLineChart;
+            var geometry = new StreamGeometry();
+            using (var context = geometry.Open())
+            {
+                Point previous = default;
+                for (int i = 0; i < points.Count; i++)
                 {
-                    var PathGeometry = new PathGeometry();
-                    PathGeometry.Figures.Add(PathFigure);
-                    var Path = new Path()
-                    {
-                        Data = PathGeometry,
-                        Stroke = new SolidColorBrush(Colors.Gray),
-                        StrokeThickness = 2,
-                        StrokeLineJoin = PenLineJoin.Round,
-                    };
-                    PART_Canvas.Children.Add(Path);
+                    var point = new Point(points[i].X, GetVerticalByValue(points[i].Record.Value));
+                    if (i == 0)
+                        context.BeginFigure(point, false, false);
+                    else if (usePath)
+                        context.LineTo(point, true, false);
+                    else
+                        PART_Canvas.Children.Add(new Line
+                        {
+                            X1 = previous.X, Y1 = previous.Y, X2 = point.X, Y2 = point.Y,
+                            Stroke = Brushes.Gray, StrokeThickness = 2
+                        });
+                    previous = point;
                 }
             }
+            if (usePath)
+            {
+                geometry.Freeze();
+                PART_Canvas.Children.Add(new Path
+                {
+                    Data = geometry, Stroke = Brushes.Gray, StrokeThickness = 2,
+                    StrokeLineJoin = PenLineJoin.Round
+                });
+            }
 
-            // Record Point
+            bool UsePathElementForRecordPoint = TimelineModule.Instance.UsePathElementForRecordPoint;
             {
                 var GeometryGroup = UsePathElementForRecordPoint ? new GeometryGroup() : null;
                 int ButtonCacheIndex = 0;
-
-                VisibleLastIndex = Math.Max(VisibleLastIndex, VisibleFirstIndex);
-                for (int Index = VisibleFirstIndex; Index <= VisibleLastIndex; Index++)
+                foreach (var (X, CurrentRecord) in points)
                 {
-                    var CurrentKeyFrame = (KeyFrame)Track.KeyFrames[Index]!;
-                    foreach (var CurrentRecord in CurrentKeyFrame.Records)
+                    if (X < -5 || X > PART_Canvas.ActualWidth + 5)
+                        continue;
+                    var Y = GetVerticalByValue(CurrentRecord.Value);
+                    if (UsePathElementForRecordPoint)
                     {
-                        var X = Timeline.GetHorizontalByTime(CurrentKeyFrame.DateTime, Offset);
-                        var Y = GetVerticalByValue(CurrentRecord.Value);
-                        if (UsePathElementForRecordPoint)
+                        GeometryGroup!.Children.Add(new EllipseGeometry(new Point(X, Y), 4, 4));
+                    }
+                    else
+                    {
+                        Button? Button = null;
+                        if (ButtonCacheIndex >= ButtonCache.Count)
                         {
-                            GeometryGroup!.Children.Add(new EllipseGeometry(new Point(X, Y), 4, 4));
+                            Debug.Assert(ButtonCacheIndex == ButtonCache.Count);
+                            Button = new Button()
+                            {
+                                Style = RecordMarkButtonStyle,
+                                DataContext = CurrentRecord,
+                            };
+                            ButtonCache.Add(Button);
+                            PART_ButtonCacheCanvas.Children.Add(Button);
                         }
                         else
                         {
-                            Button? Button = null;
-                            if (ButtonCacheIndex >= ButtonCache.Count)
-                            {
-                                Debug.Assert(ButtonCacheIndex == ButtonCache.Count);
-                                Button = new Button()
-                                {
-                                    Style = RecordMarkButtonStyle,
-                                    DataContext = CurrentRecord,
-                                };
-                                ButtonCache.Add(Button);
-                                PART_ButtonCacheCanvas.Children.Add(Button);
-                            }
-                            else
-                            {
-                                Button = ButtonCache[ButtonCacheIndex];
-                                Button.DataContext = CurrentRecord;
-                            }
-                            ButtonCacheIndex++;
-                            Button.RenderTransform = new TranslateTransform
-                            {
-                                X = X - Button.Width * 0.5,
-                                Y = Y - Button.Height * 0.5,
-                            };
+                            Button = ButtonCache[ButtonCacheIndex];
+                            Button.DataContext = CurrentRecord;
                         }
+                        Button.Visibility = Visibility.Visible;
+                        ButtonCacheIndex++;
+                        Button.RenderTransform = new TranslateTransform
+                        {
+                            X = X - Button.Width * 0.5,
+                            Y = Y - Button.Height * 0.5,
+                        };
                     }
                 }
                 for (int Index = ButtonCacheIndex; Index < ButtonCache.Count; Index++)
                 {
                     var Button = ButtonCache[Index];
-                    Button.RenderTransform = new TranslateTransform
-                    {
-                        X = -Button.Width,
-                        Y = -Button.Height,
-                    };
+                    Button.Visibility = Visibility.Collapsed;
+                    Button.DataContext = null;
                 }
                 if (UsePathElementForRecordPoint)
                 {
